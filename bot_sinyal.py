@@ -114,7 +114,23 @@ def resample_4h(df):
 def load_data():
     tf = C["TIMEFRAME"]
     key = os.getenv("TWELVEDATA_API_KEY", "").strip()
+    td_error = None
     if key:
+        try:
+            return _load_twelvedata(tf, key)
+        except Exception as e:  # mis. emas tidak termasuk paket gratis -> pakai Yahoo
+            td_error = str(e)[:120]
+            print("Twelve Data gagal, beralih ke Yahoo:", td_error)
+    ltf = fetch_yahoo(C["YAHOO_SYMBOL"], {"15m": "15m", "1h": "60m"}[tf], {"15m": "45d", "1h": "180d"}[tf])
+    htf = resample_4h(fetch_yahoo(C["YAHOO_SYMBOL"], "60m", "400d"))
+    src = f"{C['YAHOO_SYMBOL']} futures (Yahoo; bisa beda beberapa dolar dari broker)"
+    if td_error:
+        src += f" — Twelve Data ditolak: {td_error}"
+    return ltf, htf, src
+
+
+def _load_twelvedata(tf, key):
+    if True:
         ltf = fetch_twelvedata(C["SYMBOL"], {"15m": "15min", "1h": "1h"}[tf], 3000, key)
         htf = fetch_twelvedata(C["SYMBOL"], "4h", 800, key)
         try:
@@ -126,9 +142,6 @@ def load_data():
         except Exception as e:  # harga live hanya pelengkap
             print("Harga live Twelve Data gagal:", e)
         return ltf, htf, f"{C['SYMBOL']} spot (Twelve Data)"
-    ltf = fetch_yahoo(C["YAHOO_SYMBOL"], {"15m": "15m", "1h": "60m"}[tf], {"15m": "45d", "1h": "180d"}[tf])
-    htf = resample_4h(fetch_yahoo(C["YAHOO_SYMBOL"], "60m", "400d"))
-    return ltf, htf, f"{C['YAHOO_SYMBOL']} futures (Yahoo; bisa beda beberapa dolar dari broker)"
 
 
 # --------------------------------------------------------------------------
