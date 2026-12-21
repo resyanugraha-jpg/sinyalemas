@@ -98,7 +98,13 @@ def fetch_yahoo(symbol, interval, rng):
     q = res["indicators"]["quote"][0]
     df = pd.DataFrame({k: q[k] for k in ("open", "high", "low", "close")},
                       index=pd.to_datetime(res["timestamp"], unit="s", utc=True))
-    return df.dropna().astype(float).sort_index()
+    df = df.dropna().astype(float).sort_index()
+    meta = res.get("meta", {})
+    if meta.get("regularMarketPrice"):
+        df.attrs["live_price"] = float(meta["regularMarketPrice"])
+        if meta.get("regularMarketTime"):
+            df.attrs["live_time"] = pd.Timestamp(meta["regularMarketTime"], unit="s", tz="UTC")
+    return df
 
 
 def resample_4h(df):
@@ -111,6 +117,14 @@ def load_data():
     if key:
         ltf = fetch_twelvedata(C["SYMBOL"], {"15m": "15min", "1h": "1h"}[tf], 3000, key)
         htf = fetch_twelvedata(C["SYMBOL"], "4h", 800, key)
+        try:
+            j = requests.get("https://api.twelvedata.com/price", timeout=20,
+                             params={"symbol": C["SYMBOL"], "apikey": key}).json()
+            if "price" in j:
+                ltf.attrs["live_price"] = float(j["price"])
+                ltf.attrs["live_time"] = pd.Timestamp.now(tz="UTC")
+        except Exception as e:  # harga live hanya pelengkap
+            print("Harga live Twelve Data gagal:", e)
         return ltf, htf, f"{C['SYMBOL']} spot (Twelve Data)"
     ltf = fetch_yahoo(C["YAHOO_SYMBOL"], {"15m": "15m", "1h": "60m"}[tf], {"15m": "45d", "1h": "180d"}[tf])
     htf = resample_4h(fetch_yahoo(C["YAHOO_SYMBOL"], "60m", "400d"))
@@ -290,7 +304,8 @@ def replay(df):
         snap = {"trend_up": trend_up, "trend_dn": trend_dn, "htf_up": bool(htf_up[i]), "htf_dn": bool(htf_dn[i]),
                 "above_ema": bool(cl[i] > eT[i]), "struct_up": struct_up, "struct_dn": struct_dn,
                 "sup": sup, "res": res, "votes_up": votes_up, "votes_dn": votes_dn,
-                "in_sess": bool(sess[i]), "cool": i < cool_until, "pos": pos, "close": cl[i]}
+                "in_sess": bool(sess[i]), "cool": i < cool_until, "pos": pos, "close": cl[i],
+                "levels": list(levels)}
     return events, snap
 
 
@@ -365,15 +380,61 @@ def msg_exit(e, close_t):
             f"Hasil: <b>{e['r']:+.2f}x risiko</b>")
 
 
-def msg_status(snap, last_close_t, src):
+def live_info(raw, delta, now):
+    """Harga terbaru + candle yang sedang berjalan (belum close)."""
+    if raw is None or len(raw) == 0:
+        return None
+    forming = raw[raw.index + delta > now]
+    bar = forming.iloc[-1] if len(forming) else None
+    price = raw.attrs.get("live_price", float(raw["close"].iloc[-1]))
+    t = raw.attrs.get("live_time", raw.index[-1])
+    info = {"price": price, "time": t, "bar": None}
+    if bar is not None:
+        info["bar"] = {"start": forming.index[-1], "open": float(bar.open), "high": float(bar.high),
+                       "low": float(bar.low)}
+    return info
+
+
+def live_lines(live, snap):
+    if not live:
+        return []
+    px = live["price"]
+    age = (pd.Timestamp.now(tz="UTC") - live["time"]).total_seconds() / 60
+    lines = [f"⚡ <b>Harga live: {p(px)}</b> (data pukul {wib(live['time'])}"
+             + (f", ±{age:.0f} menit lalu)" if age >= 1 else ")")]
+    b = live["bar"]
+    if b:
+        arah = "naik" if px > b["open"] else "turun" if px < b["open"] else "datar"
+        lines.append(f"Candle berjalan (mulai {wib(b['start'])}): buka {p(b['open'])}, "
+                     f"tertinggi {p(max(b['high'], px))}, terendah {p(min(b['low'], px))}, sejauh ini {arah} "
+                     f"{px - b['open']:+.2f}")
+    lv = snap.get("levels") or []
+    res_l = min((v for v in lv if v > px), default=None)
+    sup_l = max((v for v in lv if v < px), default=None)
+    lines.append("Resistance dari harga live: " + (f"{p(res_l)} (+{res_l - px:.2f})" if res_l else "-")
+                 + " · Support: " + (f"{p(sup_l)} (-{px - sup_l:.2f})" if sup_l else "-"))
+    if snap.get("res") and px > snap["res"]:
+        lines.append(f"⚠️ Harga live sudah menembus resistance {p(snap['res'])} (belum dikonfirmasi candle close)")
+    if snap.get("sup") and px < snap["sup"]:
+        lines.append(f"⚠️ Harga live sudah menembus support {p(snap['sup'])} (belum dikonfirmasi candle close)")
+    q = snap.get("pos")
+    if q:
+        r_now = ((px - q["entry"]) if q["side"] == "BELI" else (q["entry"] - px)) / q["risk"] if q["risk"] else 0
+        lines.append(f"Posisi {q['side']} saat ini: {r_now:+.2f}x risiko")
+    return lines
+
+
+def msg_status(snap, last_close_t, src, live=None):
     s = snap
     tr = "NAIK" if s["trend_up"] else "TURUN" if s["trend_dn"] else "SIDEWAYS (jangan entry)"
     st = ("JEDA (habis kalah beruntun)" if s["cool"] else
           f"Tren naik: tunggu {C['NEED_N']} saksi BELI" if s["trend_up"] else
           f"Tren turun: tunggu {C['NEED_N']} saksi JUAL" if s["trend_dn"] else "TUNGGU: tren tidak jelas")
     struct = "puncak & lembah naik" if s["struct_up"] else "puncak & lembah turun" if s["struct_dn"] else "campur"
-    lines = [f"🤖 <b>Bot sinyal v2 aktif</b> · {C['SYMBOL']} ({C['TIMEFRAME']})",
-             f"Harga terakhir: <b>{p(s['close'])}</b> ({wib(last_close_t)})",
+    lines = [f"🤖 <b>Bot sinyal v2 aktif</b> · {C['SYMBOL']} ({C['TIMEFRAME']})"]
+    lines += live_lines(live, s)
+    lines += ["",
+             f"📊 <b>Analisa candle close terakhir</b> ({wib(last_close_t)}, harga {p(s['close'])})",
              f"Arah tren: <b>{tr}</b>",
              f"  · 4 jam: {'naik' if s['htf_up'] else 'turun' if s['htf_dn'] else 'campur'}"
              f" · EMA {C['EMA_TREND']}: {'di atas' if s['above_ema'] else 'di bawah'} · struktur: {struct}",
@@ -464,6 +525,7 @@ def run(now=None, data=None):
         return []
 
     ltf, htf, src = data or load_data()
+    live = live_info(ltf, delta, now)
     ltf = ltf[ltf.index + delta <= now]                       # hanya candle yang sudah close
     htf = htf[htf.index + pd.Timedelta(hours=4) <= now]
     if len(ltf) < C["EMA_TREND"] + 100:
@@ -486,7 +548,7 @@ def run(now=None, data=None):
             messages.append(f"⏸ <b>Bot jeda</b> {C['COOL_BARS']} candle setelah {C['LOSS_TRIG']}x kalah beruntun "
                             f"(seperti cooldown Meridian).")
     if want_status:
-        messages.append(msg_status(snap, df.index[-1] + delta, src))
+        messages.append(msg_status(snap, df.index[-1] + delta, src, live))
     if "help" in cmds:
         messages.append(HELP_TEXT)
 
