@@ -35,7 +35,7 @@ jobs:
           MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
           # ===== PENGATURAN (ubah angka di bawah ini) =====
           TIMEFRAME: "1h"        # "1h" atau "15m"
-          BALANCE: "20"          # saldo akun (USD)
+          BALANCE: "100"          # saldo akun (USD)
           RISK_PCT: "1"          # risiko per trade (%)
           CONTRACT_SIZE: "1"   # emas akun standar = 100, akun cent = 1
         run: python bot_sinyal.py
