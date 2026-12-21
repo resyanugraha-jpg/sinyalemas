@@ -384,14 +384,16 @@ def live_info(raw, delta, now):
     """Harga terbaru + candle yang sedang berjalan (belum close)."""
     if raw is None or len(raw) == 0:
         return None
-    forming = raw[raw.index + delta > now]
-    bar = forming.iloc[-1] if len(forming) else None
+    # Yahoo menambahkan 1 baris "tick" terakhir yang jamnya tidak pas (mis. 17:07);
+    # gabungkan semua baris sejak awal candle yang sedang berjalan.
+    start = now.floor(delta)
+    forming = raw[raw.index >= start]
     price = raw.attrs.get("live_price", float(raw["close"].iloc[-1]))
     t = raw.attrs.get("live_time", raw.index[-1])
     info = {"price": price, "time": t, "bar": None}
-    if bar is not None:
-        info["bar"] = {"start": forming.index[-1], "open": float(bar.open), "high": float(bar.high),
-                       "low": float(bar.low)}
+    if len(forming):
+        info["bar"] = {"start": start, "open": float(forming["open"].iloc[0]),
+                       "high": float(forming["high"].max()), "low": float(forming["low"].min())}
     return info
 
 
@@ -526,6 +528,7 @@ def run(now=None, data=None):
 
     ltf, htf, src = data or load_data()
     live = live_info(ltf, delta, now)
+    ltf = ltf[ltf.index == ltf.index.floor(delta)]            # buang baris "tick" yang jamnya tidak pas
     ltf = ltf[ltf.index + delta <= now]                       # hanya candle yang sudah close
     htf = htf[htf.index + pd.Timedelta(hours=4) <= now]
     if len(ltf) < C["EMA_TREND"] + 100:
