@@ -1,0 +1,48 @@
+name: Sinyal Telegram
+
+on:
+  schedule:
+    # Tiap jam di menit ke-3 (untuk TIMEFRAME 1h).
+    # Untuk TIMEFRAME 15m ganti menjadi:  - cron: "3,18,33,48 * * * *"
+    - cron: "3 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sinyal
+  cancel-in-progress: false
+
+jobs:
+  sinyal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install pandas numpy requests
+
+      - name: Cek sinyal
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
+          # ===== PENGATURAN (ubah angka di bawah ini) =====
+          TIMEFRAME: "1h"        # "1h" atau "15m"
+          BALANCE: "20"          # saldo akun (USD)
+          RISK_PCT: "1"          # risiko per trade (%)
+          CONTRACT_SIZE: "1"   # emas akun standar = 100, akun cent = 1
+        run: python bot_sinyal.py
+
+      - name: Simpan status
+        run: |
+          git config user.name "sinyal-bot"
+          git config user.email "sinyal-bot@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet || (git commit -m "update status bot" && git push)
