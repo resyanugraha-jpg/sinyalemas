@@ -392,6 +392,51 @@ def msg_status(snap, last_close_t, src):
 
 
 # --------------------------------------------------------------------------
+# Perintah dari Telegram (dicek setiap kali bot jalan)
+# --------------------------------------------------------------------------
+
+STATUS_WORDS = {"cek status", "status", "cek", "cekstatus", "cek_status", "kondisi", "pasar"}
+HELP_WORDS = {"start", "help", "bantuan", "menu", "perintah"}
+
+HELP_TEXT = ("🤖 <b>Perintah bot sinyal</b>\n"
+             "• <b>cek status</b> (atau /status): kondisi pasar terbaru, tren, support/resistance, saksi, posisi\n"
+             "• <b>bantuan</b> (atau /help): daftar perintah ini\n\n"
+             "Bot memeriksa pesan Anda setiap ±5 menit, jadi balasan bisa butuh 5-15 menit.\n"
+             "Sinyal BELI/JUAL tetap dikirim otomatis tanpa perlu perintah.")
+
+
+def get_commands(offset):
+    """Ambil pesan baru untuk bot. Hanya dari TELEGRAM_CHAT_ID Anda; pesan orang lain diabaikan."""
+    token, chat = os.getenv("TELEGRAM_TOKEN", "").strip(), os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat:
+        return [], offset
+    params = {"timeout": 0, "allowed_updates": json.dumps(["message"])}
+    if offset is not None:
+        params["offset"] = offset
+    r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", params=params, timeout=30)
+    data = r.json()
+    if not data.get("ok"):
+        print("getUpdates gagal:", data)
+        return [], offset
+    cmds = []
+    for u in data.get("result", []):
+        offset = u["update_id"] + 1
+        msg = u.get("message") or {}
+        if str(msg.get("chat", {}).get("id")) != chat:
+            continue
+        text = (msg.get("text") or "").strip().lower().lstrip("/").split("@")[0].strip()
+        if text in STATUS_WORDS:
+            cmds.append("status")
+        elif text in HELP_WORDS:
+            cmds.append("help")
+    return cmds, offset
+
+
+def last_closed_bar_open(now, delta):
+    return now.floor(delta) - delta
+
+
+# --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
 
@@ -401,6 +446,23 @@ def run(now=None, data=None):
         sys.exit("TIMEFRAME harus '1h' atau '15m'")
     delta = TF_DELTA[tf]
     now = now or pd.Timestamp.now(tz="UTC")
+    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+    cmds, new_offset = get_commands(state.get("tg_offset"))
+    manual = os.getenv("MANUAL_RUN", "").lower() == "true"
+    want_status = manual or "status" in cmds
+
+    # Tidak ada candle baru dan tidak ada perintah -> selesai tanpa unduh data
+    checked = state.get("checked_until") or state.get("last_bar")
+    has_new_bar = not checked or pd.Timestamp(checked) < last_closed_bar_open(now, delta)
+    if not has_new_bar and not want_status and data is None:
+        if "help" in cmds:
+            send(HELP_TEXT)
+        if new_offset != state.get("tg_offset"):
+            state["tg_offset"] = new_offset
+            STATE_FILE.write_text(json.dumps(state, indent=2))
+        print(f"Tidak ada candle baru. Perintah: {cmds or '-'}")
+        return []
+
     ltf, htf, src = data or load_data()
     ltf = ltf[ltf.index + delta <= now]                       # hanya candle yang sudah close
     htf = htf[htf.index + pd.Timedelta(hours=4) <= now]
@@ -409,7 +471,6 @@ def run(now=None, data=None):
     df = indicators(ltf, htf)
     events, snap = replay(df)
 
-    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
     last = pd.Timestamp(state["last_bar"]) if state.get("last_bar") else df.index[-2]
     messages = []
     for i, e in events:
@@ -424,12 +485,16 @@ def run(now=None, data=None):
         elif e["type"] == "cool":
             messages.append(f"⏸ <b>Bot jeda</b> {C['COOL_BARS']} candle setelah {C['LOSS_TRIG']}x kalah beruntun "
                             f"(seperti cooldown Meridian).")
-    if os.getenv("MANUAL_RUN", "").lower() == "true":
+    if want_status:
         messages.append(msg_status(snap, df.index[-1] + delta, src))
+    if "help" in cmds:
+        messages.append(HELP_TEXT)
 
     for m in messages:
         send(m)
-    STATE_FILE.write_text(json.dumps({"last_bar": df.index[-1].isoformat(), "version": 2}, indent=2))
+    STATE_FILE.write_text(json.dumps({"last_bar": df.index[-1].isoformat(), "version": 2,
+                                      "checked_until": last_closed_bar_open(now, delta).isoformat(),
+                                      "tg_offset": new_offset}, indent=2))
     print(f"Selesai. Pesan terkirim: {len(messages)}")
     return events
 
