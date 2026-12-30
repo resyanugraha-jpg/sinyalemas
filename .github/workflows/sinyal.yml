@@ -2,11 +2,9 @@ name: Sinyal Telegram
 
 on:
   schedule:
-    # Jadwal SINYAL (lama, tetap ada): tiap jam di menit ke-3.
-    # Untuk TIMEFRAME 15m ganti menjadi:  - cron: "3,18,33,48 * * * *"
-    - cron: "3 * * * *"
-    # TAMBAHAN: tiap 5 menit untuk membaca perintah Telegram ("cek status").
-    # Sinyal tidak akan terkirim dua kali; tiap candle hanya dianalisa sekali.
+    # Jadwal SINYAL: tiap candle 15 menit close (menit ke-3, 18, 33, 48).
+    - cron: "3,18,33,48 * * * *"
+    # Cadangan tiap 5 menit. Tiap candle hanya dianalisa sekali, jadi sinyal tidak terkirim dua kali.
     - cron: "*/5 * * * *"
   workflow_dispatch: {}
   repository_dispatch:
@@ -39,10 +37,16 @@ jobs:
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
           # ===== PENGATURAN (ubah angka di bawah ini) =====
-          TIMEFRAME: "1h"        # "1h" atau "15m"
-          BALANCE: "100"          # saldo akun (USD)
-          RISK_PCT: "1"          # risiko per trade (%)
-          CONTRACT_SIZE: "1"     # emas akun standar = 100, akun cent = 1
+          TIMEFRAME: "15m"       # v4 per sesi memakai 15 menit
+          HTF_TF: "1h"           # timeframe besar untuk arah tren
+          BALANCE: "100"         # modal yang Anda pertahankan (USD)
+          LOT_MODE: "fixed"      # fixed = lot tetap, risk = lot dari persen risiko
+          FIXED_LOT: "0.01"      # lot per posisi
+          MAX_LOSS_USD: "10"     # batas rugi per sinyal jika SL kena = sama dengan untung maks (0 = mati)
+          MAX_TP: "10"           # TP3 maksimal $10 dari entry (TP1 maks $5)
+          USE_3TP: "1"           # 1 = TP1/TP2/TP3 untuk 3 posisi, 0 = 1 target + trailing
+          RISK_PCT: "1"          # hanya dipakai jika LOT_MODE = risk
+          CONTRACT_SIZE: "100"   # emas akun STANDAR = 100 (akun cent = 1)
         run: python bot_sinyal.py
 
       - name: Simpan status
