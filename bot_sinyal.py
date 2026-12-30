@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
 """
-Bot Sinyal Emas v2 -> Telegram
-Logika sama dengan script TradingView "Sinyal FX v2" (konfluensi ala Meridian):
-  1. Tunggu >= 2 dari 4 SAKSI setuju dalam 6 candle:
+Bot Sinyal Emas v4 (per sesi + lot tetap + 3 target) -> Telegram
+Logika sama dengan script TradingView "Sinyal FX v4":
+  0. MAKSIMAL 1 sinyal per sesi: Sydney, Asia, Eropa, US (0 sampai 4 sinyal sehari)
+  1. Tunggu >= 2 dari 4 SAKSI setuju dalam 8 candle (timeframe 15 menit):
        EMA 9 x EMA 21 | pantul di support / tolak di resistance |
        tembus puncak/lembah terakhir | RSI menyeberangi 50
-  2. Saring: arah tren (4 jam + EMA 200 + struktur), ruang ke level S/R
-     berikutnya, jam aktif, tidak mengejar harga, volatilitas wajar,
+  2. Saring: arah tren (1 jam + EMA 200 + struktur), ruang ke level S/R
+     berikutnya, tidak mengejar harga, volatilitas wajar,
      jeda setelah 3x kalah beruntun
-  3. SL di balik swing, TP sebelum level S/R berikutnya, trailing take profit
+  3. SL di balik swing. 3 target untuk 3 posisi 0.01 lot:
+       TP1 = 1x risiko, TP3 = sebelum level S/R berikutnya, TP2 = di tengahnya.
+       TP1 kena -> SL posisi sisanya pindah ke entry; TP2 kena -> SL posisi ke-3 pindah ke TP1.
+  4. Lot tetap: tiap sinyal menampilkan rugi/untung untuk 1, 2 dan 3 posisi.
+  5. Batas rugi: sinyal dilewati jika 1 posisi saja rugi > MAX_LOSS_USD saat kena SL;
+     jumlah posisi yang disarankan dikurangi supaya total rugi tidak melewati batas.
 Bot memutar ulang seluruh riwayat setiap kali jalan (sama seperti TradingView),
 lalu hanya mengirim kejadian dari candle yang belum pernah dilaporkan.
 Bot ini TIDAK membuka posisi di broker. Hanya mengirim sinyal ke Telegram.
+Bot tidak menerima perintah; pesan hanya dikirim saat ada sinyal atau posisi ditutup.
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
 import math
+import html
 import os
+import re
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -35,8 +45,15 @@ def env(name, default):
 C = {
     "SYMBOL": env("SYMBOL", "XAU/USD"),
     "YAHOO_SYMBOL": env("YAHOO_SYMBOL", "GC=F"),
-    "TIMEFRAME": env("TIMEFRAME", "1h"),
-    "BALANCE": float(env("BALANCE", "20")),
+    "TIMEFRAME": env("TIMEFRAME", "15m"),
+    "HTF_TF": env("HTF_TF", "1h"),                # timeframe besar untuk arah tren: "1h" atau "4h"
+    "BALANCE": float(env("BALANCE", "100")),
+    "LOT_MODE": env("LOT_MODE", "fixed"),         # "fixed" = lot tetap, "risk" = lot dari persen risiko
+    "FIXED_LOT": float(env("FIXED_LOT", "0.01")),  # lot per posisi
+    "MAX_LOSS_USD": float(env("MAX_LOSS_USD", "10")),  # batas rugi per sinyal (0 = mati)
+    "USE_3TP": env("USE_3TP", "1") == "1",         # 3 target (TP1/TP2/TP3) untuk 3 posisi
+    "TP1_R": float(env("TP1_R", "1")),             # TP1 = berapa x risiko
+    "MAX_TP": float(env("MAX_TP", "10")),          # TP3 maksimal dari entry (gerakan harga $, 0 = mati); TP1 maks separuhnya
     "RISK_PCT": float(env("RISK_PCT", "1")),
     "CONTRACT_SIZE": float(env("CONTRACT_SIZE", "100")),
     # arah tren
@@ -51,14 +68,11 @@ C = {
     "MERGE": float(env("MERGE_ATR", "0.6")),
     # konfluensi
     "NEED_N": int(env("NEED_N", "2")),
-    "WIN": int(env("WIN_BARS", "6")),
+    "WIN": int(env("WIN_BARS", "8")),
     # penyaringan
-    "MIN_RR": float(env("MIN_RR", "1.5")),
+    "MIN_RR": float(env("MIN_RR", "1.3")),
     "MAX_SL_ATR": float(env("MAX_SL_ATR", "3")),
     "CHASE_ATR": float(env("CHASE_ATR", "1.5")),
-    "USE_SESSION": env("USE_SESSION", "1") == "1",
-    "SESS_START": int(env("SESSION_START_UTC", "7")),
-    "SESS_END": int(env("SESSION_END_UTC", "20")),
     "LOSS_TRIG": int(env("LOSS_TRIG", "3")),
     "COOL_BARS": int(env("COOL_BARS", "12")),
     # keluar
@@ -71,6 +85,20 @@ C = {
 }
 
 TF_DELTA = {"15m": pd.Timedelta(minutes=15), "1h": pd.Timedelta(hours=1)}
+HTF_DELTA = {"1h": pd.Timedelta(hours=1), "4h": pd.Timedelta(hours=4)}
+
+# Sesi (jam UTC, tidak tumpang-tindih). Desember: WIB = UTC+7.
+#   Sydney 21-24 UTC = 04:00-07:00 WIB   | Asia 00-07 UTC = 07:00-14:00 WIB
+#   Eropa  07-12 UTC = 14:00-19:00 WIB   | US   12-21 UTC = 19:00-04:00 WIB
+SESSIONS = [("Sydney", 21, 24, "04:00-07:00 WIB"), ("Asia", 0, 7, "07:00-14:00 WIB"),
+            ("Eropa", 7, 12, "14:00-19:00 WIB"), ("US", 12, 21, "19:00-04:00 WIB")]
+
+
+def session_of(t):
+    for name, a, b, label in SESSIONS:
+        if a <= t.hour < b:
+            return name, label, f"{t.strftime('%Y-%m-%d')}-{name}"
+    return None, None, None
 STATE_FILE = Path(__file__).with_name("state.json")
 WIB = dt.timezone(dt.timedelta(hours=7))
 
@@ -92,19 +120,22 @@ def fetch_twelvedata(symbol, interval, n, key):
 
 
 def fetch_yahoo(symbol, interval, rng):
-    r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}", timeout=30,
-                     params={"interval": interval, "range": rng}, headers={"User-Agent": "Mozilla/5.0"})
-    res = r.json()["chart"]["result"][0]
+    last_err = None
+    for attempt, host in enumerate(("query1", "query2", "query1")):
+        try:
+            r = requests.get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{symbol}", timeout=30,
+                             params={"interval": interval, "range": rng}, headers={"User-Agent": "Mozilla/5.0"})
+            res = r.json()["chart"]["result"][0]
+            break
+        except Exception as e:  # mis. 429 terlalu banyak permintaan -> tunggu lalu coba lagi
+            last_err = f"{getattr(r, 'status_code', '?') if 'r' in locals() else '?'} {e}"
+            time.sleep(3 * (attempt + 1))
+    else:
+        raise RuntimeError(f"Yahoo gagal: {last_err}")
     q = res["indicators"]["quote"][0]
     df = pd.DataFrame({k: q[k] for k in ("open", "high", "low", "close")},
                       index=pd.to_datetime(res["timestamp"], unit="s", utc=True))
-    df = df.dropna().astype(float).sort_index()
-    meta = res.get("meta", {})
-    if meta.get("regularMarketPrice"):
-        df.attrs["live_price"] = float(meta["regularMarketPrice"])
-        if meta.get("regularMarketTime"):
-            df.attrs["live_time"] = pd.Timestamp(meta["regularMarketTime"], unit="s", tz="UTC")
-    return df
+    return df.dropna().astype(float).sort_index()
 
 
 def resample_4h(df):
@@ -122,25 +153,20 @@ def load_data():
             td_error = str(e)[:120]
             print("Twelve Data gagal, beralih ke Yahoo:", td_error)
     ltf = fetch_yahoo(C["YAHOO_SYMBOL"], {"15m": "15m", "1h": "60m"}[tf], {"15m": "45d", "1h": "180d"}[tf])
-    htf = resample_4h(fetch_yahoo(C["YAHOO_SYMBOL"], "60m", "400d"))
+    h60 = fetch_yahoo(C["YAHOO_SYMBOL"], "60m", "400d" if C["HTF_TF"] == "4h" else "120d")
+    h60 = h60[h60.index == h60.index.floor("1h")]
+    htf = resample_4h(h60) if C["HTF_TF"] == "4h" else h60
     src = f"{C['YAHOO_SYMBOL']} futures (Yahoo; bisa beda beberapa dolar dari broker)"
     if td_error:
         src += f" — Twelve Data ditolak: {td_error}"
+    src = html.escape(src, quote=False)
     return ltf, htf, src
 
 
 def _load_twelvedata(tf, key):
     if True:
         ltf = fetch_twelvedata(C["SYMBOL"], {"15m": "15min", "1h": "1h"}[tf], 3000, key)
-        htf = fetch_twelvedata(C["SYMBOL"], "4h", 800, key)
-        try:
-            j = requests.get("https://api.twelvedata.com/price", timeout=20,
-                             params={"symbol": C["SYMBOL"], "apikey": key}).json()
-            if "price" in j:
-                ltf.attrs["live_price"] = float(j["price"])
-                ltf.attrs["live_time"] = pd.Timestamp.now(tz="UTC")
-        except Exception as e:  # harga live hanya pelengkap
-            print("Harga live Twelve Data gagal:", e)
+        htf = fetch_twelvedata(C["SYMBOL"], C["HTF_TF"], 800, key)
         return ltf, htf, f"{C['SYMBOL']} spot (Twelve Data)"
 
 
@@ -176,12 +202,12 @@ def indicators(ltf, htf):
     df["rsi"] = rsi(df.close)
     h = htf.copy()
     h["f"], h["s"], h["c"] = ema(h.close, C["HTF_FAST"]), ema(h.close, C["HTF_SLOW"]), h.close
-    h["avail"] = h.index + pd.Timedelta(hours=4)       # hanya candle 4 jam yang sudah close
+    h["avail"] = h.index + HTF_DELTA[C["HTF_TF"]]     # hanya candle timeframe besar yang sudah close
     m = pd.merge_asof(pd.DataFrame({"t": df.index}), h[["avail", "f", "s", "c"]].sort_values("avail"),
                       left_on="t", right_on="avail", direction="backward")
     df["htf_up"] = ((m["c"] > m["s"]) & (m["f"] > m["s"])).values
     df["htf_dn"] = ((m["c"] < m["s"]) & (m["f"] < m["s"])).values
-    df["in_sess"] = [(not C["USE_SESSION"]) or (C["SESS_START"] <= t.hour < C["SESS_END"]) for t in df.index]
+    df["sess_key"] = [session_of(t)[2] for t in df.index]
     return df
 
 
@@ -193,7 +219,7 @@ def replay(df):
     o, hi, lo, cl = (df[k].to_numpy() for k in ("open", "high", "low", "close"))
     atr, atr_avg = df.atr.to_numpy(), df.atr_avg.to_numpy()
     e9, e21, eT, rs = df.ema9.to_numpy(), df.ema21.to_numpy(), df.emaT.to_numpy(), df.rsi.to_numpy()
-    htf_up, htf_dn, sess = df.htf_up.to_numpy(), df.htf_dn.to_numpy(), df.in_sess.to_numpy()
+    htf_up, htf_dn, sess = df.htf_up.to_numpy(), df.htf_dn.to_numpy(), df.sess_key.to_numpy()
     L, R, W = C["PIV_L"], C["PIV_R"], C["WIN"]
     n = len(df)
 
@@ -202,6 +228,7 @@ def replay(df):
     prev_lastPH = prev_lastPL = None
     ev = {k: None for k in ("uC", "uB", "uS", "uM", "dC", "dB", "dS", "dM")}
     last_sig = -10 ** 9
+    last_sig_sess = None          # sesi terakhir yang sudah dapat sinyal (maks. 1 sinyal per sesi)
     loss_streak, cool_until = 0, 0
     pos = None
     events = []      # (bar_index, dict)
@@ -213,7 +240,18 @@ def replay(df):
     for i in range(n):
         a = atr[i]
         # ---- 1) kelola posisi yang sedang berjalan (mulai candle setelah entry) ----
-        if pos and i >= pos["fill_bar"]:
+        if pos and i >= pos["fill_bar"] and C["USE_3TP"]:
+            if i == pos["fill_bar"]:
+                pos["entry"] = o[i]
+            done = manage_3tp(pos, i, o[i], hi[i], lo[i], cl[i], events)
+            if done:
+                loss_streak = loss_streak + 1 if sum(pos["legs"]) < 0 else 0
+                if C["LOSS_TRIG"] > 0 and loss_streak >= C["LOSS_TRIG"]:
+                    cool_until = i + C["COOL_BARS"]
+                    loss_streak = 0
+                    events.append((i, {"type": "cool", "until": cool_until}))
+                pos = None
+        elif pos and i >= pos["fill_bar"]:
             if i == pos["fill_bar"]:
                 pos["entry"] = o[i]
             long = pos["side"] == "BELI"
@@ -298,28 +336,88 @@ def replay(df):
         tp_s = cl[i] - risk_s * C["MAX_RR"] if sup is None else max(sup + zw, cl[i] - risk_s * C["MAX_RR"])
         rr_s = (cl[i] - tp_s) / risk_s if risk_s > 0 else 0
         vol_ok = np.isnan(atr_avg[i]) or a <= atr_avg[i] * 2.5
-        base = bool(sess[i]) and pos is None and i >= cool_until and vol_ok and (i - last_sig > W)
-        buy = base and trend_up and len(votes_up) >= C["NEED_N"] and (cl[i] - e21[i]) <= C["CHASE_ATR"] * a \
+        sess_ok = sess[i] is not None and sess[i] != last_sig_sess
+        base = sess_ok and pos is None and i >= cool_until and vol_ok and (i - last_sig > W)
+        buy = base and safe_n(risk_b) >= 1 and trend_up and len(votes_up) >= C["NEED_N"] and (cl[i] - e21[i]) <= C["CHASE_ATR"] * a \
             and risk_b <= C["MAX_SL_ATR"] * a and rr_b >= C["MIN_RR"]
-        sell = base and trend_dn and len(votes_dn) >= C["NEED_N"] and (e21[i] - cl[i]) <= C["CHASE_ATR"] * a \
+        sell = base and safe_n(risk_s) >= 1 and trend_dn and len(votes_dn) >= C["NEED_N"] and (e21[i] - cl[i]) <= C["CHASE_ATR"] * a \
             and risk_s <= C["MAX_SL_ATR"] * a and rr_s >= C["MIN_RR"]
         if buy or sell:
             side = "BELI" if buy else "JUAL"
             sl, tp, risk = (sl_b, tp_b, risk_b) if buy else (sl_s, tp_s, risk_s)
+            rr = rr_b if buy else rr_s
+            tps = three_tps(cl[i], risk, rr, 1 if buy else -1)
+            tp = tps[2]                     # target tunggal (mode tanpa 3 TP) ikut dibatasi MAX_TP
             pos = {"side": side, "sig_bar": i, "fill_bar": i + 1, "signal_px": cl[i], "entry": cl[i],
                    "sl": sl, "tp": tp, "risk": risk, "tstop": None, "peak": cl[i],
                    "trail_px": cl[i] + risk * C["TRAIL_TRIG"] if buy else cl[i] - risk * C["TRAIL_TRIG"],
-                   "offset": risk * C["TRAIL_DROP"]}
+                   "offset": risk * C["TRAIL_DROP"],
+                   "tps": tps, "n_ok": safe_n(risk), "stage": 0, "stop": sl, "legs": [None, None, None]}
             last_sig = i
+            last_sig_sess = sess[i]
+            name, label, _ = session_of(df.index[i])
             events.append((i, {"type": "signal", "side": side, "close": cl[i], "sl": sl, "tp": tp, "risk": risk,
+                               "tps": tps, "n_ok": safe_n(risk),
+                               "session": name, "session_label": label,
                                "rr": rr_b if buy else rr_s, "votes": votes_up if buy else votes_dn,
                                "sup": sup, "res": res}))
-        snap = {"trend_up": trend_up, "trend_dn": trend_dn, "htf_up": bool(htf_up[i]), "htf_dn": bool(htf_dn[i]),
-                "above_ema": bool(cl[i] > eT[i]), "struct_up": struct_up, "struct_dn": struct_dn,
-                "sup": sup, "res": res, "votes_up": votes_up, "votes_dn": votes_dn,
-                "in_sess": bool(sess[i]), "cool": i < cool_until, "pos": pos, "close": cl[i],
-                "levels": list(levels)}
+        snap = {"pos": pos}
     return events, snap
+
+
+def safe_n(risk):
+    """Jumlah posisi lot tetap yang total ruginya (jika SL kena) tidak melewati MAX_LOSS_USD. 0 = lewati sinyal."""
+    if C["LOT_MODE"] != "fixed" or C["MAX_LOSS_USD"] <= 0:
+        return 3
+    per = usd(risk)
+    return 3 if per <= 0 else int(min(3, math.floor(C["MAX_LOSS_USD"] / per + 1e-9)))
+
+
+def three_tps(px, risk, rr, d):
+    """TP1 = TP1_R x risiko, TP3 = target S/R (tp lama), TP2 = di tengah TP1 dan TP3."""
+    t1, t3 = risk * min(C["TP1_R"], rr * 0.8), risk * rr
+    if C["MAX_TP"] > 0:
+        t3, t1 = min(t3, C["MAX_TP"]), min(t1, C["MAX_TP"] / 2)
+    t1 = min(t1, t3)
+    return [px + d * t for t in (t1, (t1 + t3) / 2, t3)]
+
+
+def manage_3tp(pos, i, o, h, l, c, events):
+    """Kelola 3 posisi (masing-masing FIXED_LOT). Kembalikan True jika semua posisi sudah tertutup."""
+    long = pos["side"] == "BELI"
+    d = 1 if long else -1
+    e = pos["entry"]
+    stop = pos["stop"]
+    # 1) stop dicek dulu (anggapan paling hati-hati jika SL dan TP kena di candle yang sama)
+    if (long and l <= stop) or ((not long) and h >= stop):
+        px = min(o, stop) if long else max(o, stop)
+        for k in range(pos["stage"], 3):
+            pos["legs"][k] = (px - e) * d
+        why = ("SL", "BE", "LOCK")[pos["stage"]]
+        events.append((i, {"type": "exit3", "why": why, "pos": dict(pos, legs=list(pos["legs"])), "exit": px}))
+        return True
+    # 2) target satu per satu
+    while pos["stage"] < 3:
+        k = pos["stage"]
+        tpx = pos["tps"][k]
+        if not ((long and h >= tpx) or ((not long) and l <= tpx)):
+            break
+        px = max(o, tpx) if long else min(o, tpx)
+        pos["legs"][k] = (px - e) * d
+        pos["stage"] += 1
+        if k < 2:
+            pos["stop"] = e if k == 0 else pos["tps"][0]   # berlaku mulai candle berikutnya
+            events.append((i, {"type": "tp", "k": k + 1, "pos": dict(pos, legs=list(pos["legs"])), "exit": px}))
+        else:
+            events.append((i, {"type": "exit3", "why": "TP3", "pos": dict(pos, legs=list(pos["legs"])), "exit": px}))
+            return True
+    # 3) tutup paksa karena waktu
+    if C["MAX_HOLD"] > 0 and i - pos["sig_bar"] >= C["MAX_HOLD"]:
+        for k in range(pos["stage"], 3):
+            pos["legs"][k] = (c - e) * d
+        events.append((i, {"type": "exit3", "why": "WAKTU", "pos": dict(pos, legs=list(pos["legs"])), "exit": c}))
+        return True
+    return False
 
 
 def add_level(levels, touches, p, dist):
@@ -344,8 +442,12 @@ def send(text):
     if not token or not chat:
         print("---- (TELEGRAM_TOKEN / TELEGRAM_CHAT_ID belum diisi, pesan hanya dicetak) ----\n" + text)
         return
-    r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", timeout=30,
-                      json={"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True})
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    r = requests.post(url, timeout=30, json={"chat_id": chat, "text": text, "parse_mode": "HTML",
+                                             "disable_web_page_preview": True})
+    if not r.ok and "parse" in r.text.lower():      # format HTML rusak -> kirim sebagai teks biasa
+        plain = re.sub(r"</?b>", "", text)
+        r = requests.post(url, timeout=30, json={"chat_id": chat, "text": plain, "disable_web_page_preview": True})
     if not r.ok:
         raise RuntimeError(f"Gagal kirim Telegram: {r.status_code} {r.text[:300]}")
 
@@ -367,10 +469,44 @@ def lot_line(risk):
     return f"Lot: <b>modal terlalu kecil</b> (0.01 lot = rugi ±${0.01 * per_lot:.2f} jika kena SL, batas ${risk_usd:.2f})"
 
 
+def usd(px_dist):
+    """Jarak harga -> dolar untuk 1 posisi lot tetap (akun standar: 0.01 lot emas = $1 per $1)."""
+    return px_dist * C["FIXED_LOT"] * C["CONTRACT_SIZE"]
+
+
+def money(x):
+    return f"{'+' if x >= 0 else '−'}${abs(x):,.2f}"
+
+
+def fixed_lot_block(e):
+    bal = C["BALANCE"]
+    loss1 = usd(e["risk"])
+    gains = [usd(abs(t - e["close"])) for t in e["tps"]]
+    lot = f"{C['FIXED_LOT']:.2f}"
+    n_ok = e.get("n_ok", 3)
+    lines = [f"<b>Lot tetap {lot} per posisi</b> (saldo ${bal:,.0f}, rugi jika SL kena sebelum TP1):"]
+    for n in (1, 2, 3):
+        if n > n_ok:
+            lines.append(f"• {n} posisi: ✖ melewati batas rugi ${C['MAX_LOSS_USD']:,.2f} (−${loss1 * n:,.2f})")
+            continue
+        loss = loss1 * n
+        pct = loss / bal * 100 if bal > 0 else 0
+        mark = " ⛔ melebihi saldo" if pct >= 100 else " ⚠️" if pct >= 50 else ""
+        tgt = "TP1" if n == 1 else f"TP1-TP{n}"
+        lines.append(f"• {n} posisi: rugi maks <b>−${loss:,.2f}</b> ({pct:.0f}% saldo){mark} · "
+                     f"untung jika {tgt} kena {money(sum(gains[:n]))}")
+    if C["MAX_LOSS_USD"] > 0:
+        lines.append(f"👉 <b>Disarankan maksimal {n_ok} posisi</b> (batas rugi ${C['MAX_LOSS_USD']:,.2f} per sinyal)")
+    return "\n".join(lines)
+
+
 def msg_signal(e, close_t, src):
+    if C["USE_3TP"]:
+        return msg_signal_3tp(e, close_t, src)
     icon = "🟢" if e["side"] == "BELI" else "🔴"
     tren = "NAIK" if e["side"] == "BELI" else "TURUN"
-    return (f"{icon} <b>SINYAL {e['side']}</b> {C['SYMBOL']} ({C['TIMEFRAME']}) · v2\n"
+    return (f"{icon} <b>SINYAL {e['side']}</b> {C['SYMBOL']} ({C['TIMEFRAME']}) · v3\n"
+            f"Sesi <b>{e['session']}</b> ({e['session_label']}) · sinyal ke-1 dan terakhir untuk sesi ini\n"
             f"Candle close: {wib(close_t)}\n\n"
             f"Entry ±: <b>{p(e['close'])}</b>\n"
             f"Stop loss: <b>{p(e['sl'])}</b>  (jarak {e['risk']:.2f})\n"
@@ -384,6 +520,63 @@ def msg_signal(e, close_t, src):
             f"Cek kalender berita. Sinyal otomatis, bukan saran investasi.")
 
 
+def msg_signal_3tp(e, close_t, src):
+    icon = "🟢" if e["side"] == "BELI" else "🔴"
+    tren = "NAIK" if e["side"] == "BELI" else "TURUN"
+    r = [abs(t - e["close"]) / e["risk"] for t in e["tps"]]
+    lot_txt = fixed_lot_block(e) if C["LOT_MODE"] == "fixed" else lot_line(e["risk"])
+    return (f"{icon} <b>SINYAL {e['side']}</b> {C['SYMBOL']} ({C['TIMEFRAME']}) · v4\n"
+            f"Sesi <b>{e['session']}</b> ({e['session_label']}) · sinyal ke-1 dan terakhir untuk sesi ini\n"
+            f"Candle close: {wib(close_t)}\n\n"
+            f"Entry ±: <b>{p(e['close'])}</b>\n"
+            f"Stop loss: <b>{p(e['sl'])}</b>  (jarak {e['risk']:.2f})\n"
+            f"TP1: <b>{p(e['tps'][0])}</b> ({r[0]:.1f}x) → tutup posisi ke-1\n"
+            f"TP2: <b>{p(e['tps'][1])}</b> ({r[1]:.1f}x) → tutup posisi ke-2\n"
+            f"TP3: <b>{p(e['tps'][2])}</b> ({r[2]:.1f}x) → tutup posisi ke-3\n"
+            f"Aturan: TP1 kena → SL posisi sisanya pindah ke entry. TP2 kena → SL posisi ke-3 pindah ke TP1.\n\n"
+            f"{lot_txt}\n\n"
+            f"Arah tren: {tren} · Saksi ({len(e['votes'])}/4): {', '.join(e['votes'])}\n"
+            f"Support terdekat: {p(e['sup'])} · Resistance terdekat: {p(e['res'])}\n"
+            f"Sumber harga: {src}\n\n"
+            f"⚠️ Hitung ulang SL/TP dari harga broker Anda (pakai jarak yang sama). "
+            f"Cek kalender berita dan margin. Sinyal otomatis, bukan saran investasi.")
+
+
+def msg_tp(e, close_t):
+    pos, k = e["pos"], e["k"]
+    gain = usd(pos["legs"][k - 1])
+    n_ok = pos.get("n_ok", 3)
+    if k >= n_ok:
+        move = (f"Jika Anda membuka {n_ok} posisi sesuai saran, semua posisi sudah selesai. ✅"
+                + (f"\n(Untuk posisi tambahan: " + ("SL ke entry" if k == 1 else "SL ke TP1") + ")" if n_ok < 3 else ""))
+    elif k == 1:
+        move = (f"👉 <b>Pindahkan SL posisi ke-2 dan ke-3 ke harga entry Anda</b> (± {p(pos['entry'])}).\n"
+                f"Sisa target: TP2 {p(pos['tps'][1])} · TP3 {p(pos['tps'][2])}")
+    else:
+        move = (f"👉 <b>Pindahkan SL posisi ke-3 ke TP1: {p(pos['tps'][0])}</b>.\n"
+                f"Sisa target: TP3 {p(pos['tps'][2])}")
+    return (f"✅ <b>TP{k} tercapai</b> · {pos['side']} {C['SYMBOL']} ({wib(close_t)})\n"
+            f"Tutup posisi ke-{k}: hasil {money(gain)} per {C['FIXED_LOT']:.2f} lot.\n"
+            f"{move}")
+
+
+def msg_exit3(e, close_t):
+    pos = e["pos"]
+    head = {"TP3": "🏁 <b>TP3 tercapai</b>, semua posisi selesai",
+            "SL": "❌ <b>STOP LOSS kena</b> sebelum TP1",
+            "BE": "➖ <b>Posisi sisa kena SL di entry</b> (setelah TP1)",
+            "LOCK": "🔒 <b>Posisi ke-3 kena SL di TP1</b> (setelah TP2)",
+            "WAKTU": "⏱ <b>Posisi sisa ditutup (waktu habis)</b>"}[e["why"]]
+    legs = [usd(x) for x in pos["legs"]]
+    lines = [f"{head} · {pos['side']} {C['SYMBOL']}",
+             f"Entry {p(pos['entry'])} → terakhir keluar {p(e['exit'])} ({wib(close_t)})",
+             f"Hasil per jumlah posisi ({C['FIXED_LOT']:.2f} lot per posisi):"]
+    n_ok = pos.get("n_ok", 3)
+    for n in range(1, n_ok + 1):
+        lines.append(f"• {n} posisi: <b>{money(sum(legs[:n]))}</b>" + (" (sesuai saran)" if n == n_ok and n_ok < 3 else ""))
+    return "\n".join(lines)
+
+
 def msg_exit(e, close_t):
     pos = e["pos"]
     head = {"TP": "✅ <b>TARGET tercapai</b>", "SL": "❌ <b>STOP LOSS kena</b>",
@@ -393,128 +586,39 @@ def msg_exit(e, close_t):
             f"Hasil: <b>{e['r']:+.2f}x risiko</b>")
 
 
-def live_info(raw, delta, now):
-    """Harga terbaru + candle yang sedang berjalan (belum close)."""
-    if raw is None or len(raw) == 0:
-        return None
-    # Yahoo menambahkan 1 baris "tick" terakhir yang jamnya tidak pas (mis. 17:07);
-    # gabungkan semua baris sejak awal candle yang sedang berjalan.
-    start = now.floor(delta)
-    forming = raw[raw.index >= start]
-    price = raw.attrs.get("live_price", float(raw["close"].iloc[-1]))
-    t = raw.attrs.get("live_time", raw.index[-1])
-    info = {"price": price, "time": t, "bar": None}
-    if len(forming):
-        info["bar"] = {"start": start, "open": float(forming["open"].iloc[0]),
-                       "high": float(forming["high"].max()), "low": float(forming["low"].min())}
-    return info
-
-
-def live_lines(live, snap):
-    if not live:
-        return []
-    px = live["price"]
-    age = (pd.Timestamp.now(tz="UTC") - live["time"]).total_seconds() / 60
-    lines = [f"⚡ <b>Harga live: {p(px)}</b> (data pukul {wib(live['time'])}"
-             + (f", ±{age:.0f} menit lalu)" if age >= 1 else ")")]
-    b = live["bar"]
-    if b:
-        arah = "naik" if px > b["open"] else "turun" if px < b["open"] else "datar"
-        lines.append(f"Candle berjalan (mulai {wib(b['start'])}): buka {p(b['open'])}, "
-                     f"tertinggi {p(max(b['high'], px))}, terendah {p(min(b['low'], px))}, sejauh ini {arah} "
-                     f"{px - b['open']:+.2f}")
-    lv = snap.get("levels") or []
-    res_l = min((v for v in lv if v > px), default=None)
-    sup_l = max((v for v in lv if v < px), default=None)
-    lines.append("Resistance dari harga live: " + (f"{p(res_l)} (+{res_l - px:.2f})" if res_l else "-")
-                 + " · Support: " + (f"{p(sup_l)} (-{px - sup_l:.2f})" if sup_l else "-"))
-    if snap.get("res") and px > snap["res"]:
-        lines.append(f"⚠️ Harga live sudah menembus resistance {p(snap['res'])} (belum dikonfirmasi candle close)")
-    if snap.get("sup") and px < snap["sup"]:
-        lines.append(f"⚠️ Harga live sudah menembus support {p(snap['sup'])} (belum dikonfirmasi candle close)")
-    q = snap.get("pos")
-    if q:
-        r_now = ((px - q["entry"]) if q["side"] == "BELI" else (q["entry"] - px)) / q["risk"] if q["risk"] else 0
-        lines.append(f"Posisi {q['side']} saat ini: {r_now:+.2f}x risiko")
-    return lines
-
-
-def msg_status(snap, last_close_t, src, live=None):
-    s = snap
-    tr = "NAIK" if s["trend_up"] else "TURUN" if s["trend_dn"] else "SIDEWAYS (jangan entry)"
-    st = ("JEDA (habis kalah beruntun)" if s["cool"] else
-          f"Tren naik: tunggu {C['NEED_N']} saksi BELI" if s["trend_up"] else
-          f"Tren turun: tunggu {C['NEED_N']} saksi JUAL" if s["trend_dn"] else "TUNGGU: tren tidak jelas")
-    struct = "puncak & lembah naik" if s["struct_up"] else "puncak & lembah turun" if s["struct_dn"] else "campur"
-    lines = [f"🤖 <b>Bot sinyal v2 aktif</b> · {C['SYMBOL']} ({C['TIMEFRAME']})"]
-    lines += live_lines(live, s)
-    lines += ["",
-             f"📊 <b>Analisa candle close terakhir</b> ({wib(last_close_t)}, harga {p(s['close'])})",
-             f"Arah tren: <b>{tr}</b>",
-             f"  · 4 jam: {'naik' if s['htf_up'] else 'turun' if s['htf_dn'] else 'campur'}"
-             f" · EMA {C['EMA_TREND']}: {'di atas' if s['above_ema'] else 'di bawah'} · struktur: {struct}",
-             f"Resistance terdekat: {p(s['res'])}",
-             f"Support terdekat: {p(s['sup'])}",
-             f"Saksi BELI {len(s['votes_up'])}/4: {', '.join(s['votes_up']) or '-'}",
-             f"Saksi JUAL {len(s['votes_dn'])}/4: {', '.join(s['votes_dn']) or '-'}",
-             f"Jam aktif: {'ya' if s['in_sess'] else 'tidak'}",
-             f"Status: <b>{st}</b>"]
-    if s["pos"]:
-        q = s["pos"]
-        lines.append(f"Posisi dipantau: {q['side']} entry {p(q['entry'])}, SL {p(q['sl'])}, TP {p(q['tp'])}")
-    lines.append(f"Saldo {C['BALANCE']:g} USD · risiko {C['RISK_PCT']:g}% · kontrak/lot {C['CONTRACT_SIZE']:g}")
-    lines.append(f"Sumber harga: {src}")
+def msg_health(events, df, delta, src, pos):
+    """Pesan singkat saat tombol Run workflow ditekan: hanya memastikan bot hidup, tanpa analisa pasar."""
+    sigs = [(i, e) for i, e in events if e["type"] == "signal"]
+    if sigs:
+        i, e = sigs[-1]
+        last_sig = f"{'🟢' if e['side'] == 'BELI' else '🔴'} {e['side']} sesi {e['session']} ({wib(df.index[i] + delta)})"
+    else:
+        last_sig = "belum ada"
+    lines = [f"✅ <b>Bot sinyal berjalan normal</b> · {C['SYMBOL']} ({C['TIMEFRAME']})",
+             f"Candle terakhir diperiksa: {wib(df.index[-1] + delta)}",
+             f"Sinyal terakhir: {last_sig}",
+             f"Posisi dari sinyal yang sedang dipantau: "
+             + ((f"{pos['side']} (SL sekarang {p(pos['stop'])}, TP1 {p(pos['tps'][0])}, "
+                 f"TP2 {p(pos['tps'][1])}, TP3 {p(pos['tps'][2])}, sudah kena {pos['stage']} target)")
+                if pos and C["USE_3TP"] else
+                f"{pos['side']} (SL {p(pos['sl'])}, TP {p(pos['tp'])})" if pos else "tidak ada"),
+             (f"Lot tetap {C['FIXED_LOT']:.2f} per posisi · saldo ${C['BALANCE']:,.0f} · 3 target · "
+              f"batas rugi per sinyal ${C['MAX_LOSS_USD']:,.2f}"
+              if C["LOT_MODE"] == "fixed" else f"Lot dari risiko {C['RISK_PCT']:g}% · saldo ${C['BALANCE']:,.0f}"),
+             f"Sumber harga: {src}",
+             "",
+             "Sesi (maks. 1 sinyal per sesi): " + " · ".join(f"{n} {l}" for n, _, _, l in SESSIONS),
+             "Bot hanya mengirim pesan saat ada SINYAL BELI/JUAL atau saat posisi dari sinyal ditutup."]
     return "\n".join(lines)
-
-
-# --------------------------------------------------------------------------
-# Perintah dari Telegram (dicek setiap kali bot jalan)
-# --------------------------------------------------------------------------
-
-STATUS_WORDS = {"cek status", "status", "cek", "cekstatus", "cek_status", "kondisi", "pasar"}
-HELP_WORDS = {"start", "help", "bantuan", "menu", "perintah"}
-
-HELP_TEXT = ("🤖 <b>Perintah bot sinyal</b>\n"
-             "• <b>cek status</b> (atau /status): kondisi pasar terbaru, tren, support/resistance, saksi, posisi\n"
-             "• <b>bantuan</b> (atau /help): daftar perintah ini\n\n"
-             "Bot memeriksa pesan Anda setiap ±5 menit, jadi balasan bisa butuh 5-15 menit.\n"
-             "Sinyal BELI/JUAL tetap dikirim otomatis tanpa perlu perintah.")
-
-
-def get_commands(offset):
-    """Ambil pesan baru untuk bot. Hanya dari TELEGRAM_CHAT_ID Anda; pesan orang lain diabaikan."""
-    token, chat = os.getenv("TELEGRAM_TOKEN", "").strip(), os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat:
-        return [], offset
-    params = {"timeout": 0, "allowed_updates": json.dumps(["message"])}
-    if offset is not None:
-        params["offset"] = offset
-    r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", params=params, timeout=30)
-    data = r.json()
-    if not data.get("ok"):
-        print("getUpdates gagal:", data)
-        return [], offset
-    cmds = []
-    for u in data.get("result", []):
-        offset = u["update_id"] + 1
-        msg = u.get("message") or {}
-        if str(msg.get("chat", {}).get("id")) != chat:
-            continue
-        text = (msg.get("text") or "").strip().lower().lstrip("/").split("@")[0].strip()
-        if text in STATUS_WORDS:
-            cmds.append("status")
-        elif text in HELP_WORDS:
-            cmds.append("help")
-    return cmds, offset
-
-
-def last_closed_bar_open(now, delta):
-    return now.floor(delta) - delta
 
 
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
+
+def last_closed_bar_open(now, delta):
+    return now.floor(delta) - delta
+
 
 def run(now=None, data=None):
     tf = C["TIMEFRAME"]
@@ -523,33 +627,29 @@ def run(now=None, data=None):
     delta = TF_DELTA[tf]
     now = now or pd.Timestamp.now(tz="UTC")
     state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
-    cmds, new_offset = get_commands(state.get("tg_offset"))
     manual = os.getenv("MANUAL_RUN", "").lower() == "true"
-    want_status = manual or "status" in cmds
 
-    # Tidak ada candle baru dan tidak ada perintah -> selesai tanpa unduh data
+    # Belum ada candle baru -> selesai tanpa unduh data
     checked = state.get("checked_until") or state.get("last_bar")
     has_new_bar = not checked or pd.Timestamp(checked) < last_closed_bar_open(now, delta)
-    if not has_new_bar and not want_status and data is None:
-        if "help" in cmds:
-            send(HELP_TEXT)
-        if new_offset != state.get("tg_offset"):
-            state["tg_offset"] = new_offset
-            STATE_FILE.write_text(json.dumps(state, indent=2))
-        print(f"Tidak ada candle baru. Perintah: {cmds or '-'}")
+    if not has_new_bar and not manual and data is None:
+        print("Belum ada candle baru.")
         return []
 
     ltf, htf, src = data or load_data()
-    live = live_info(ltf, delta, now)
     ltf = ltf[ltf.index == ltf.index.floor(delta)]            # buang baris "tick" yang jamnya tidak pas
     ltf = ltf[ltf.index + delta <= now]                       # hanya candle yang sudah close
-    htf = htf[htf.index + pd.Timedelta(hours=4) <= now]
+    htf = htf[htf.index == htf.index.floor(HTF_DELTA[C["HTF_TF"]])]
+    htf = htf[htf.index + HTF_DELTA[C["HTF_TF"]] <= now]
     if len(ltf) < C["EMA_TREND"] + 100:
         raise RuntimeError(f"Data terlalu sedikit ({len(ltf)} candle)")
     df = indicators(ltf, htf)
     events, snap = replay(df)
 
-    last = pd.Timestamp(state["last_bar"]) if state.get("last_bar") else df.index[-2]
+    # Versi/timeframe baru -> jangan kirim ulang sinyal lama, mulai dari candle terakhir saja
+    fresh = state.get("version") != 4 or state.get("timeframe") != tf or not state.get("last_bar")
+    last = df.index[-2] if fresh else pd.Timestamp(state["last_bar"])
+    since = last if fresh else pd.Timestamp(state.get("since", state["last_bar"]))
     messages = []
     for i, e in events:
         t = df.index[i]
@@ -558,21 +658,21 @@ def run(now=None, data=None):
         close_t = t + delta
         if e["type"] == "signal":
             messages.append(msg_signal(e, close_t, src))
-        elif e["type"] == "exit":
-            messages.append(msg_exit(e, close_t))
+        elif e["type"] in ("exit", "exit3", "tp"):
+            if df.index[e["pos"]["sig_bar"]] > since:      # hanya posisi dari sinyal yang pernah dikirim
+                fn = {"exit": msg_exit, "exit3": msg_exit3, "tp": msg_tp}[e["type"]]
+                messages.append(fn(e, close_t))
         elif e["type"] == "cool":
             messages.append(f"⏸ <b>Bot jeda</b> {C['COOL_BARS']} candle setelah {C['LOSS_TRIG']}x kalah beruntun "
                             f"(seperti cooldown Meridian).")
-    if want_status:
-        messages.append(msg_status(snap, df.index[-1] + delta, src, live))
-    if "help" in cmds:
-        messages.append(HELP_TEXT)
+    if manual:
+        messages.append(msg_health(events, df, delta, src, snap.get("pos")))
 
     for m in messages:
         send(m)
-    STATE_FILE.write_text(json.dumps({"last_bar": df.index[-1].isoformat(), "version": 2,
-                                      "checked_until": last_closed_bar_open(now, delta).isoformat(),
-                                      "tg_offset": new_offset}, indent=2))
+    STATE_FILE.write_text(json.dumps({"last_bar": df.index[-1].isoformat(), "version": 4, "timeframe": tf,
+                                      "since": since.isoformat(),
+                                      "checked_until": last_closed_bar_open(now, delta).isoformat()}, indent=2))
     print(f"Selesai. Pesan terkirim: {len(messages)}")
     return events
 
